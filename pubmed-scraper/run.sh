@@ -8,7 +8,7 @@
 #     ./run.sh --search proteomics --days 14
 #
 # The first run creates a local virtual environment (.venv) and installs the
-# dependencies; later runs reuse it.
+# dependencies; later runs reuse it. ./run.sh --setup does only that step.
 #
 set -euo pipefail
 
@@ -38,6 +38,10 @@ if ! "$VENV/bin/python" -c "import requests, yaml" 2>/dev/null; then
     "$VENV/bin/pip" install --quiet --upgrade pip
     "$VENV/bin/pip" install --quiet -r requirements.txt
     echo "Setup complete."
+fi
+
+if [ "${1:-}" = "--setup" ]; then
+    exit 0
 fi
 
 if [ $# -eq 0 ]; then

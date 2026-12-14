@@ -14,9 +14,11 @@ it stays within NCBI's terms of use.
 ## Quick start: one click
 
 ```bash
-chmod +x run.sh   # once
-./run.sh          # or double-click it and choose "Run in Terminal"
+./install.sh      # once: adds "PubMed Scraper" to the menu and desktop
 ```
+
+Then launch it from the menu or desktop icon. Or skip the launcher and run
+`./run.sh` directly (or double-click it and choose "Run in Terminal").
 
 `run.sh` sets up its own virtual environment on the first run (no system-wide
 `pip install` needed), then asks you what to look for:
