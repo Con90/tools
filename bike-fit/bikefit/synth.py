@@ -110,8 +110,13 @@ def truth(r: Rider) -> dict[str, float]:
 
 
 def make_track(r: Rider, noise_px: float = 0.0, dropout: float = 0.0, swaps: float = 0.0,
-               spikes: float = 0.0, swap_runs: int = 0, seed: int = 0) -> Track:
-    """Synthetic Track. The near side is the right leg (drive-side view)."""
+               spikes: float = 0.0, swap_runs: int = 0, seed: int = 0,
+               bias_mm: dict[str, tuple[float, float]] | None = None) -> Track:
+    """Synthetic Track. The near side is the right leg (drive-side view).
+
+    bias_mm misplaces joints consistently, as a pose model might:
+    joint -> (mm forward, mm up).
+    """
     rng = np.random.default_rng(seed)
     near, far = pose_mm(r), pose_mm(r, np.pi)
     n = len(near["hip"])
@@ -121,6 +126,9 @@ def make_track(r: Rider, noise_px: float = 0.0, dropout: float = 0.0, swaps: flo
             src = pose[j] if (j in LEG_JOINTS or side == "right") else near[j]
             px = to_px(r, src) + rng.normal(0, noise_px, (n, 2)) if noise_px else to_px(r, src)
             track.points[(side, j)] = np.column_stack([px, np.full(n, vis)])
+    for j, (fwd, up) in (bias_mm or {}).items():
+        for side in ("right", "left"):
+            track.points[(side, j)][:, :2] += np.array([r.facing * fwd, -up]) * r.px_per_mm
     if dropout:
         for j in JOINTS:
             m = rng.random(n) < dropout
@@ -165,6 +173,8 @@ def render_video(r: Rider, path: str) -> None:
                 if pose is far and a_ not in LEG_JOINTS:
                     continue
                 cv2.line(img, P(pose[a_][i]), P(pose[b_][i]), col, th, cv2.LINE_AA)
+        for j in ("hip", "knee", "ankle"):         # stickers, to click on with `correct`
+            cv2.circle(img, P(near[j][i]), 7, (80, 230, 120), -1, cv2.LINE_AA)
         for sgn in (1, -1):
             pedal = sgn * r.crank * np.array([np.sin(phi[i]), np.cos(phi[i])])
             cv2.line(img, P((0, 0)), P(pedal), (40, 40, 40), 8, cv2.LINE_AA)

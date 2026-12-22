@@ -12,9 +12,10 @@ import numpy as np
 
 from . import __version__
 from .cycles import GRID
-from .draw import still
+from .draw import read_frames, still
 from .export import status, summary_markdown
 from .fitting import METRICS
+from .placement import offsets_mm
 
 CSS = """
 :root{
@@ -112,7 +113,7 @@ if(cp){cp.addEventListener('click',function(){
 """
 
 ICON = {"good": "✓", "fair": "▲", "poor": "✕", "in range": "✓",
-        "below": "▼", "above": "▲", "n/a": "–"}
+        "below": "▼", "above": "\u25b2", "n/a": "\u2013", "too close to call": "\u2248"}
 
 
 def _nice_step(span: float) -> float:
@@ -183,17 +184,23 @@ def curve_table(curve: dict) -> str:
             f"<th>Mean</th><th>SD</th></tr>{rows}</table></div></details>")
 
 
-def range_bar(value, p25, p75, rng) -> str:
+def range_bar(value, p25, p75, rng, uncertainty=None) -> str:
     if value is None or rng is None:
         return ""
     lo = min(rng.lo, p25 if p25 is not None else value, value)
     hi = max(rng.hi, p75 if p75 is not None else value, value)
+    if uncertainty:
+        lo, hi = min(lo, value - uncertainty), max(hi, value + uncertainty)
     pad = max(3.0, (hi - lo) * 0.15)
     lo, hi = lo - pad, hi + pad
     W, H = 150, 18
     X = lambda v: 4 + (W - 8) * (v - lo) / (hi - lo)
     out = [f'<svg class="bar" width="{W}" height="{H}" viewBox="0 0 {W} {H}" aria-hidden="true">',
            f'<rect class="refb" x="{X(rng.lo):.1f}" y="3" width="{X(rng.hi) - X(rng.lo):.1f}" height="12" rx="2"/>']
+    if uncertainty:
+        a, b = X(value - uncertainty), X(value + uncertainty)
+        out.append(f'<path d="M{a:.1f} 9H{b:.1f}M{a:.1f} 5v8M{b:.1f} 5v8" fill="none" '
+                   'stroke="var(--text-2)" stroke-width="1"/>')
     if p25 is not None and p75 is not None:
         out.append(f'<line x1="{X(p25):.1f}" x2="{X(p75):.1f}" y1="9" y2="9" stroke="var(--series)" stroke-width="2"/>')
     out.append(f'<circle cx="{X(value):.1f}" cy="9" r="4.5" fill="var(--series)" stroke="var(--surface)" stroke-width="2"/></svg>')
@@ -207,6 +214,8 @@ def _img(data: bytes) -> str:
 def build(an, out: Path, overlay: Path | None) -> Path:
     s, sm = an.settings, an.summary
     knee = sm["knee_ext"]["median"]
+    place = an.placement
+    unc = f" \u00b1 {place.uncertainty:.0f}" if place.uncertainty else ""
     saddle = next((r for r in an.recommendations if r.area == "Saddle height"), None)
     when = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
     src = Path(s["source"]).name if s["source"] else "keypoints"
@@ -216,8 +225,8 @@ def build(an, out: Path, overlay: Path | None) -> Path:
 
     hero = f"""
 <div class="hero">
-  <div class="card stat"><div class="k">Knee at full extension</div><div class="v">{fmt(knee)}°</div>
-    <div class="d">flexion; target {an.ranges['knee_ext'].lo:g}–{an.ranges['knee_ext'].hi:g}°</div></div>
+  <div class="card stat"><div class="k">Knee at full extension</div><div class="v">{fmt(knee)}{unc}°</div>
+    <div class="d">flexion; target {an.ranges['knee_ext'].lo:g}–{an.ranges['knee_ext'].hi:g}° ({escape(s['effort'])} riding)<br>joints {f'checked by hand on {place.n} stills' if place.checked else 'not checked by hand'}</div></div>
   <div class="card stat"><div class="k">Saddle height</div><div class="v" style="font-size:20px">{escape(saddle.action if saddle else '–')}</div>
     <div class="d">{escape(saddle.confidence + ' confidence' if saddle else '')}</div></div>
   <div class="card stat"><div class="k">Data quality</div><div class="v st {an.quality}">{ICON[an.quality]} {an.quality}</div>
@@ -233,23 +242,25 @@ def build(an, out: Path, overlay: Path | None) -> Path:
     for key, (label, unit, desc) in METRICS.items():
         m = sm[key]
         rng = an.ranges.get(key)
-        st = status(m["median"], rng)
-        cls = "good" if st == "in range" else "info" if st == "n/a" else "warn"
+        u = place.uncertainty if key == "knee_ext" else None
+        st = status(m["median"], rng, u)
+        cls = "good" if st == "in range" else "info" if st in ("n/a", "too close to call") else "warn"
         ref = "–" if rng is None else f"{rng.lo:g}–{rng.hi:g}°"
         strength = "" if rng is None else f"<span class='chip'>{escape(rng.strength)}</span>"
         mrows.append(
             f"<tr><td>{escape(label)}<div class='sub'>{escape(desc)}</div></td>"
-            f"<td class='num'>{fmt(m['median'])}°</td><td class='num'>±{fmt(m['sd'])}</td>"
-            f"<td>{range_bar(m['median'], m['p25'], m['p75'], rng)}</td>"
+            f"<td class='num'>{fmt(m['median'])}{unc if u else ''}°</td><td class='num'>±{fmt(m['sd'])}</td>"
+            f"<td>{range_bar(m['median'], m['p25'], m['p75'], rng, u)}</td>"
             f"<td class='num'>{ref}{strength}</td>"
             f"<td class='st {cls}'>{ICON[st]} {st}</td></tr>")
     metrics = ("<div class='card tbl'><table class='metrics'><tr><th>Metric</th><th>Median</th><th>SD</th>"
-               "<th>Strokes (dot = median, line = middle 50%) vs range</th><th>Reference</th><th>Status</th></tr>"
+               "<th>Dot = median, line = middle 50% of strokes, whiskers = ±</th><th>Reference</th><th>Status</th></tr>"
                + "".join(mrows) + "</table></div>")
 
     rk, rt, rh = an.ranges["knee_ext"], an.ranges["knee_top"], an.ranges["hip_closed"]
     charts = [
-        ("Knee flexion", "knee", "0° = straight leg. Shaded: reference ranges for full extension and peak bend.",
+        ("Knee flexion", "knee", "0° = straight leg. Shaded: reference ranges for full extension and peak bend."
+         + (" This curve is the pose model's own, without your hand correction." if place.checked else ""),
          [(rk.lo, rk.hi, "full-extension range"), (rt.lo, rt.hi, "peak-bend range")]),
         ("Hip angle", "hip", "Shoulder–hip–knee. Smaller = more closed.",
          [(rh.lo, rh.hi, "most-closed range")]),
@@ -267,7 +278,11 @@ def build(an, out: Path, overlay: Path | None) -> Path:
         med = np.median([r["knee_ext"] for r in an.rows])
         rep = min(range(len(an.rows)), key=lambda i: abs(an.rows[i]["knee_ext"] - med))
         r = an.rows[rep]
-        ext_img, top_img = still(an, r["ext_index"]), still(an, r["top_index"])
+        at = {k: int(an.track.frames[r[k]]) for k in ("ext_index", "top_index")}
+        imgs = read_frames(Path(s["source"]) if s["source"] else None, list(at.values()),
+                           int(an.track.frames[0]))
+        ext_img = still(an, r["ext_index"], imgs.get(at["ext_index"]), extension=True)
+        top_img = still(an, r["top_index"], imgs.get(at["top_index"]))
         figs = f"""<div class="grid2">
 <figure><img src="{_img(ext_img)}" alt="Rider at full knee extension with joint angles drawn"><figcaption>Full extension — stroke {rep + 1}
  (the most typical one), frame {int(an.track.frames[r['ext_index']])}. Knee flexion {r['knee_ext']:.1f}°.</figcaption></figure>
@@ -284,6 +299,13 @@ def build(an, out: Path, overlay: Path | None) -> Path:
         f"<tr><td>{escape(c.name)}</td><td class='num'>{escape(c.value)}</td>"
         f"<td class='st {c.grade}'>{ICON[c.grade]} {c.grade}</td><td class='sub'>{escape(c.advice)}</td></tr>"
         for c in an.checks)
+    off = offsets_mm(place, an.cleaned.facing, an.scale.mm_per_px)
+    way = lambda v, a, b: f"{abs(v):.0f} mm {a if v > 0 else b}"
+    offsets = "" if not off else (
+        "<h3 style='font-size:14px;margin:16px 0 6px'>Where the model was wrong</h3><table>"
+        "<tr><th>Joint</th><th>Model vs your clicks, at full extension</th></tr>"
+        + "".join(f"<tr><td>{j}</td><td class='num'>{way(f, 'forward', 'back')}, {way(v, 'high', 'low')}</td></tr>"
+                  for j, (f, v) in off.items()) + "</table>")
     notes = "".join(f"<li>{escape(n)}</li>" for n in an.notes)
 
     html = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -298,14 +320,14 @@ def build(an, out: Path, overlay: Path | None) -> Path:
 <h2>Through the pedal stroke</h2><div class="grid2">{chart_html}</div>
 <h2>Key positions</h2>{figs}
 {video}
-<h2>Data quality</h2><div class="card tbl"><table><tr><th>Check</th><th>Value</th><th>Grade</th><th></th></tr>{checks}</table>
+<h2>Data quality</h2><div class="card tbl"><table><tr><th>Check</th><th>Value</th><th>Grade</th><th></th></tr>{checks}</table>{offsets}
 {('<h3 style="font-size:14px;margin:16px 0 6px">Notes</h3><ul class="notes">' + notes + '</ul>') if notes else ''}</div>
 <h2>Ask an assistant</h2><div class="card"><p class="sub" style="margin-top:0">Paste this into a chat for a second opinion
 on the numbers (also saved as summary.md). <button id="copy">Copy</button></p><pre id="summary">{escape(summary_markdown(an))}</pre></div>
 <h2>How to read this</h2><div class="card"><ul class="notes">
-<li>Only saddle height gets a millimetre recommendation; it is the one measure with an established dynamic range and a direct geometric link to an adjustment. Everything else is context.</li>
+<li>Only saddle height gets a millimetre recommendation; it is the one measure here with a published dynamic range and a direct geometric link to an adjustment. Everything else is context.</li>
 <li>Angles are 2D, from one side-on camera. Camera tilt or a camera not square to the bike distorts them. Level the phone and line it up with the crank axle.</li>
-<li>Pose models place joints within a centimetre or two. Averaging across many strokes removes jitter but not a consistent offset; joint stickers and good light reduce it.</li>
+<li>The ± on the knee angle is an estimate, not a measured error. It assumes each joint may be 20 mm out as the model places it, or 7 mm out once you have marked it by hand, plus how much your clicks vary. Averaging strokes can't remove a consistent offset; <code>./run.sh correct</code> can. It corrects the full-extension numbers only.</li>
 <li>Change one thing at a time, ride it for a few days, re-film, and compare with <code>bike_fit.py compare</code>.</li>
 <li>Pain, numbness, or an injury history beats any number here. See a professional fitter for those.</li>
 </ul></div>

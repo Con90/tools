@@ -1,8 +1,9 @@
 """Per-stroke metrics, reference ranges, data-quality grading, recommendations.
 
 Only knee extension drives a numeric recommendation (saddle height). It is the
-one measure with a well-established dynamic range and a clean geometric link
-to a component adjustment. Everything else is reported against rule-of-thumb
+one measure here with a published dynamic range and a clean geometric link to
+a component adjustment, and it is only turned into a change when the knee is
+outside the range by more than the measurement's own uncertainty. Everything else is reported against rule-of-thumb
 ranges as context, and produces at most a qualitative suggestion.
 """
 
@@ -13,6 +14,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .cycles import Strokes
+from .placement import IMPLAUSIBLE_MM, Placement, offsets_mm
 
 
 @dataclass
@@ -20,7 +22,7 @@ class Range:
     lo: float
     hi: float
     basis: str
-    strength: str       # "established" | "rule of thumb"
+    strength: str       # "published" | "rule of thumb"
 
 
 TORSO_STYLES = {
@@ -31,13 +33,23 @@ TORSO_STYLES = {
 }
 
 
-def reference_ranges(style: str = "road") -> dict[str, Range]:
+# Knee flexion at the bottom of the stroke, measured dynamically. Taken from
+# summaries of papers that cite these sources; the full texts were not checked.
+KNEE_RANGES = {
+    "easy": (33, 43, "Dynamic knee flexion at the bottom of the stroke for low-intensity riding, "
+             "attributed to the review by Swart & Holliday (2019)."),
+    "hard": (30, 40, "Dynamic knee flexion at the bottom of the stroke: the range usually quoted "
+             "for high-intensity riding, and by Ferrer-Roca et al. (2012)."),
+}
+
+
+def reference_ranges(style: str = "road", effort: str = "easy") -> dict[str, Range]:
     t_lo, t_hi = TORSO_STYLES[style]
+    k_lo, k_hi, k_basis = KNEE_RANGES[effort]
     return {
-        "knee_ext": Range(33, 43, "Dynamic (video / motion capture) knee flexion at full "
-                          "extension, Ferrer-Roca et al. 2012. Static goniometer methods "
-                          "(e.g. Holmes, 25-35 deg) read 5-10 deg less flexion, so don't "
-                          "compare against those.", "established"),
+        "knee_ext": Range(k_lo, k_hi, k_basis + " Static goniometer methods (e.g. Holmes, "
+                          "25-35 deg) read less flexion, so don't compare against those.",
+                          "published"),
         "knee_top": Range(105, 115, "Typical peak knee flexion; mostly set by saddle height "
                           "and crank length.", "rule of thumb"),
         "hip_closed": Range(40, 55, "Most-closed hip angle at the top of the stroke. Very "
@@ -107,6 +119,17 @@ def per_stroke(angles: dict[str, np.ndarray], xy: dict[str, np.ndarray],
         }
         rows.append(row)
     return rows
+
+
+def correct_extension(rows: list[dict], xy: dict[str, np.ndarray], knee: np.ndarray) -> None:
+    """Redo each stroke's full-extension numbers from hand-corrected joints. In place."""
+    for r in rows:
+        seg = knee[r["start"]:r["end"] + 1]
+        i = int(np.argmin(seg))
+        r["knee_ext"], r["ext_index"] = _peak(seg, i), r["start"] + i
+        hip, kn, ankle = (xy[j][r["ext_index"]] for j in ("hip", "knee", "ankle"))
+        r["thigh_px"] = float(np.linalg.norm(hip - kn))
+        r["shank_px"] = float(np.linalg.norm(kn - ankle))
 
 
 def summarise(rows: list[dict]) -> dict[str, dict]:
@@ -182,7 +205,8 @@ class Check:
 
 def quality(fps: float, n_strokes: int, rejected: int, summary: dict, rows: list[dict],
             coverage: dict[str, float], swaps: int, n_frames: int,
-            detected: float = 1.0) -> tuple[str, list[Check]]:
+            detected: float, placement: Placement, facing: int,
+            scale: Scale) -> tuple[str, list[Check]]:
     checks = []
 
     def grade(v, good, fair, higher_better=True):
@@ -223,6 +247,20 @@ def quality(fps: float, n_strokes: int, rejected: int, summary: dict, rows: list
                         "" if g == "good" else "Thigh/shank lengths change between strokes: "
                         "camera may not be square to the bike, or the knee is moving in and "
                         "out of plane. Re-square the camera."))
+    if placement.checked:
+        off = offsets_mm(placement, facing, scale.mm_per_px)
+        far = [j for j, d in off.items() if np.hypot(*d) > IMPLAUSIBLE_MM]
+        g = "poor" if far else grade(placement.uncertainty, 4.0, 6.0, higher_better=False)
+        advice = ("" if g == "good" else
+                  f"The model and your clicks are over {IMPLAUSIBLE_MM:.0f} mm apart at the "
+                  f"{' and '.join(far)}: a wrong joint was clicked, or tracking failed." if far else
+                  "Your clicks vary between stills. Redo them, or click more stills.")
+        checks.append(Check("Joint placement", f"checked by hand on {placement.n} stills "
+                            f"(moved the knee angle {placement.shift:+.1f} deg)", g, advice))
+    else:
+        checks.append(Check("Joint placement", "not checked", "fair",
+                            "None of the other checks can tell whether the joints are in the right "
+                            "place. Run ./run.sh correct on this folder."))
     if swaps:
         frac = swaps / max(n_frames, 1)
         g = "good" if frac < 0.05 else "fair"     # corrected, so never "poor" on its own
@@ -248,8 +286,48 @@ class Recommendation:
 CAP_MM = 10.0
 
 
+def _saddle(k: float, r: Range, thigh: float, shank: float, scale: Scale,
+            placement: Placement, conf: str) -> Recommendation:
+    """Saddle advice. Only suggests a change if the knee is outside the range by
+    more than its uncertainty."""
+    u = placement.uncertainty or 0.0
+    reading = f"Knee flexion at full extension is {k:.1f} \u00b1 {u:.0f} deg"
+    rng = f"{r.lo:g}-{r.hi:g} deg range"
+    narrow = "" if placement.checked else " Checking the joints by hand would narrow this down."
+    if r.lo <= k <= r.hi:
+        spills = k - u < r.lo or k + u > r.hi
+        return Recommendation(
+            "Saddle height", "No change",
+            f"{reading}, inside the {rng}." + (" The uncertainty reaches past the edge of the "
+                                                "range, so this doesn't rule out a small error."
+                                                + narrow if spills else ""), conf, 0.0)
+    low = k > r.hi                                  # knee too bent: saddle low
+    miss = k - r.hi if low else r.lo - k
+    side = "more bent than" if low else "straighter than"
+    if miss <= u:
+        return Recommendation(
+            "Saddle height", "No change: too close to call",
+            f"{reading}, {miss:.1f} deg {side} the {rng}. That is within the uncertainty, so "
+            f"it may not be real.{narrow}", conf, 0.0)
+    target = r.hi - 2 if low else r.lo + 2
+    verb = "Raise" if low else "Lower"
+    why = (f"{reading}, {side} the {rng} by more than the uncertainty: saddle likely "
+           f"{'low' if low else 'high'}. Aiming for {target:g} deg.")
+    if not scale.mm_per_px:
+        return Recommendation("Saddle height", f"{verb} saddle (size unknown without a scale)",
+                              why + " Re-run with --leg-mm to convert to mm.", conf)
+    full = saddle_change(k, target, thigh, shank) * scale.mm_per_px
+    spread = max(abs(saddle_change(k, k + d, thigh, shank)) for d in (-u, u)) * scale.mm_per_px
+    step = float(np.clip(full, -CAP_MM, CAP_MM))
+    why += f" The full estimate is {abs(full):.0f} \u00b1 {spread:.0f} mm."
+    if abs(full) > CAP_MM:
+        why += f" Change at most {CAP_MM:.0f} mm at a time and ride it for a few days."
+    return Recommendation("Saddle height", f"{verb} saddle about {abs(step):.0f} mm",
+                          why + narrow + " Re-film after the change to confirm.", conf, round(step, 1))
+
+
 def recommend(summary: dict, ranges: dict[str, Range], scale: Scale,
-              overall_quality: str) -> list[Recommendation]:
+              overall_quality: str, placement: Placement) -> list[Recommendation]:
     recs: list[Recommendation] = []
     if overall_quality == "poor":
         recs.append(Recommendation(
@@ -262,41 +340,14 @@ def recommend(summary: dict, ranges: dict[str, Range], scale: Scale,
     r = ranges["knee_ext"]
     thigh, shank = summary["thigh_px"]["median"], summary["shank_px"]["median"]
     if k is not None and thigh and shank:
-        conf = "medium" if overall_quality == "good" else "low"
-        per_deg_px = abs(saddle_change(k, k - 1, thigh, shank))
-        per_deg = (f"{per_deg_px * scale.mm_per_px:.1f} mm" if scale.mm_per_px
-                   else f"{per_deg_px:.1f} px")
-        if r.lo <= k <= r.hi:
+        recs.append(_saddle(k, r, thigh, shank, scale, placement,
+                            "medium" if overall_quality == "good" else "low"))
+        if not placement.checked:
             recs.append(Recommendation(
-                "Saddle height", "No change",
-                f"Knee flexion at full extension is {k:.1f} deg, inside the {r.lo:g}-{r.hi:g} "
-                f"deg dynamic range. (Here, 1 deg of knee angle is about {per_deg} of saddle "
-                "height.)", conf, 0.0))
-        else:
-            target = r.hi - 2 if k > r.hi else r.lo + 2
-            d_px = saddle_change(k, target, thigh, shank)
-            verb = "Raise" if d_px > 0 else "Lower"
-            why = ("more bent than the range: saddle likely low" if k > r.hi
-                   else "straighter than the range: saddle likely high")
-            if scale.mm_per_px:
-                mm = d_px * scale.mm_per_px
-                step = float(np.clip(mm, -CAP_MM, CAP_MM))
-                action = f"{verb} saddle about {abs(step):.0f} mm"
-                extra = (f" The full estimate is {abs(mm):.0f} mm. Change at most {CAP_MM:.0f} mm "
-                         "at a time, ride it for a few days, then re-film."
-                         if abs(mm) > CAP_MM else " Re-film after the change to confirm.")
-                recs.append(Recommendation(
-                    "Saddle height", action,
-                    f"Knee flexion at full extension is {k:.1f} deg, {why} "
-                    f"({r.lo:g}-{r.hi:g} deg). Targeting {target:g} deg.{extra}",
-                    conf, round(step, 1)))
-            else:
-                recs.append(Recommendation(
-                    "Saddle height", f"{verb} saddle (size unknown without a scale)",
-                    f"Knee flexion at full extension is {k:.1f} deg, {why} "
-                    f"({r.lo:g}-{r.hi:g} deg). Targeting {target:g} deg needs "
-                    f"{abs(d_px):.0f} px of change. Re-run with --leg-mm to convert to mm.",
-                    conf))
+                "Joint placement", "Check the joints by hand",
+                "Click your real hip, knee and ankle on a few stills: ./run.sh correct on this "
+                "folder. It takes a couple of minutes and corrects the largest source of error "
+                "in the saddle height result.", "info"))
 
     rom = summary["ankle_rom"]["median"]
     if rom is not None and k is not None and rom > ranges["ankle_rom"].hi and k <= r.hi:

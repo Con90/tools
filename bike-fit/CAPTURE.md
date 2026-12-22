@@ -40,7 +40,8 @@ noise. Print this or keep it on your phone at the trainer.
       of the near side: hip (greater trochanter), outside of the knee, ankle
       bone, outside of the shoe at the ball of the foot, shoulder, elbow, wrist.
       The pose model doesn't need them, but they make it easy to see in the
-      overlay video whether the skeleton is on target, and to measure by hand.
+      overlay video whether the skeleton is on target, and to mark your joints
+      accurately in step 7.
 
 ## 4. Riding
 
@@ -63,23 +64,32 @@ noise. Print this or keep it on your phone at the trainer.
 ./run.sh analyze my_clip.mp4 --leg-mm 880 --start 5
 ```
 
-`--start 5` skips the first 5 seconds of getting settled.
+`--start 5` skips the first 5 seconds of getting settled. If you were riding
+hard rather than at a steady endurance effort, add `--effort hard`.
 
 ## 7. Check before you trust it
 
 - [ ] **Watch `overlay.mp4` first.** If the amber skeleton doesn't sit on your
       joints (especially hip, knee and ankle), the numbers are wrong. Re-film
       with better light or framing.
-- [ ] **First time only: check one angle by hand.** Pause the video at the
-      bottom of a stroke and measure the hip–knee–ankle angle yourself, with
-      [Kinovea](https://www.kinovea.org/) (free) or a protractor on screen. It
-      should agree with the report within about 3°. If it doesn't, the
-      model is misplacing a joint on your footage: tell me, don't adjust the
-      bike.
+- [ ] **Mark your real joints.** The skeleton can look right and still be 2 cm
+      out, which is enough to change the advice. Run the `correct` command that
+      `analyze` prints at the end:
+
+      ```bash
+      ./run.sh correct output/<folder>
+      ```
+
+      Click your hip, knee and ankle on six stills. Use the same bony points
+      you measured `--leg-mm` between; stickers on them before filming make
+      this easier. The report updates when you save.
+- [ ] If it says you and the model are over 60 mm apart at a joint, check you
+      clicked the right spot. If you did, tracking failed: re-film.
 
 ## 8. After a change
 
-Change one thing, ride it for a few days, re-film the same way, then:
+Change one thing, ride it for a few days, re-film the same way at the same
+effort, and mark your joints on the new run too. Then:
 
 ```bash
 ./run.sh compare output/<before-folder> output/<after-folder>

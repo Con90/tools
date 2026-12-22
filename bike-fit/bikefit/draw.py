@@ -12,20 +12,35 @@ import cv2
 import numpy as np
 
 from .landmarks import BONES
+from .placement import knee_flexion
 
 LINE = (60, 200, 255)       # BGR amber: filtered skeleton
 RAW = (255, 120, 60)        # BGR blue: raw model points
 INK = (25, 25, 25)
 
 
-def read_frame(video: Path | None, frame: int) -> np.ndarray | None:
-    if not video or not Path(video).exists():
-        return None
+def read_frames(video: Path | None, frames: list[int], first: int = 0) -> dict[int, np.ndarray]:
+    """Decode specific frames, by reading forward from `first` like the pose step does.
+
+    Jumping straight to a frame can land one or two frames off in some phone
+    videos. The foot moves ~2-3 cm per frame, so that would look like a
+    tracking error.
+    """
+    if not video or not Path(video).exists() or not frames:
+        return {}
+    want, out = set(frames), {}
     cap = cv2.VideoCapture(str(video))
-    cap.set(cv2.CAP_PROP_POS_FRAMES, int(frame))
-    ok, img = cap.read()
+    if first:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, first)
+    for f in range(first, max(want) + 1):
+        if not cap.grab():
+            break
+        if f in want:
+            ok, img = cap.retrieve()
+            if ok:
+                out[f] = img
     cap.release()
-    return img if ok else None
+    return out
 
 
 def _blank(width: int, height: int) -> np.ndarray:
@@ -76,14 +91,19 @@ def rider_box(xy: dict[str, np.ndarray], width: int, height: int, margin: float 
     return int(x0), int(y0), int(x1), int(y1)
 
 
-def still(an, sample: int, max_width: int = 900) -> bytes:
-    """JPEG of one frame with the analysed skeleton and joint angles drawn on."""
+def still(an, sample: int, img: np.ndarray | None, extension: bool = False,
+          max_width: int = 900) -> bytes:
+    """JPEG of one frame with the analysed skeleton and joint angles drawn on.
+
+    extension: draw the joints used for the full-extension numbers, which are
+    the hand-corrected ones if the joints were checked.
+    """
     tr, c = an.track, an.cleaned
-    img = read_frame(Path(tr.source) if tr.source else None, int(tr.frames[sample]))
-    if img is None:
-        img = _blank(tr.width, tr.height)
-    pts = {j: c.xy[j][sample] for j in c.xy}
+    img = _blank(tr.width, tr.height) if img is None else img.copy()
+    pts = {j: (an.ext_xy if extension else c.xy)[j][sample] for j in c.xy}
     a = {k: v[sample] for k, v in an.angles.items()}
+    if extension:
+        a["knee"] = float(knee_flexion(pts["hip"], pts["knee"], pts["ankle"]))
     fmt = lambda v: "-" if not np.isfinite(v) else f"{v:.0f}"
     labels = {"knee": f"knee {fmt(a['knee'])}", "hip": f"hip {fmt(a['hip'])}",
               "ankle": f"ankle {fmt(a['ankle'])}", "elbow": f"elbow {fmt(a['elbow'])}",
